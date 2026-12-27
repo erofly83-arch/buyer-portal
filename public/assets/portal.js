@@ -28,12 +28,14 @@ if (controls) {
   const status = document.getElementById('filter-info');
   const selected = document.querySelector('.eta-selection');
   const intervals = document.querySelectorAll('.shipment');
-  const exportLink = document.querySelector('.table-download');
-  const exportAll = new URL(exportLink.href);
+  const table = document.querySelector('.items');
   const products = document.querySelector('.products');
-  const format = new Intl.NumberFormat('ru-RU', {minimumFractionDigits:0, maximumFractionDigits:2});
+  const rubles = new Intl.NumberFormat('ru-RU');
+  const withKopecks = new Intl.NumberFormat('ru-RU', {minimumFractionDigits:2, maximumFractionDigits:2});
 
-  function select(group, eta = '') {
+  function select(group, eta = '', label = '') {
+    const billed = group === 'invoiced' || group === 'shipment';
+    table.classList.toggle('show-invoice', billed);
     let count = 0;
     let sum = 0;
     for (const button of buttons) {
@@ -48,22 +50,18 @@ if (controls) {
                        : group !== 'all' && row.dataset.group !== group;
       if (!row.hidden) {
         count++;
-        sum += Number(row.dataset.sum);
+        row.querySelector('.ordinal').textContent = String(count);
+        sum += Number(billed ? row.dataset.billedSum : row.dataset.sum);
       }
     }
-    const url = new URL(exportAll);
-    if (group !== 'all') url.searchParams.set('view', group);
-    if (eta) url.searchParams.set('eta', eta);
-    exportLink.href = url.href;
-    exportLink.querySelector('span').textContent = group === 'all' ? 'Скачать таблицу' : 'Скачать выборку';
     total.hidden = group !== 'all';
-    filtered.hidden = group === 'all' || group === 'pending';
+    filtered.hidden = group === 'all' || group === 'pending' || group === 'review';
     if (!filtered.hidden) {
       filtered.querySelector('span').textContent = group === 'invoiced' ? 'Итого по счёту' : 'Итого по выбранным позициям';
+      const format = sum % 100 ? withKopecks : rubles;
       filtered.querySelector('strong').textContent = format.format(sum / 100) + ' ₽';
     }
     selected.hidden = !eta;
-    const label = eta ? 'Отгрузка через ' + eta.replace(/(\d)-(\d)/g, '$1–$2') : '';
     selected.querySelector('span').textContent = label;
     status.textContent = (eta ? label + '. ' : '') + 'Показано ' + count + ' из ' + rows.length;
   }
@@ -74,12 +72,19 @@ if (controls) {
       if (controls.getBoundingClientRect().top < 0) controls.scrollIntoView({block:'start'});
     });
   }
-  controls.hidden = false;
+  controls.hidden = buttons.length < 2;
+  document.querySelector('.show-pending')?.addEventListener('click', event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    select('pending');
+    controls.querySelector('[data-filter="pending"]').focus({preventScroll:true});
+    products.scrollIntoView({block:'start'});
+  });
   for (const link of intervals) {
     link.addEventListener('click', event => {
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
-      select('shipment', link.dataset.eta);
+      select('shipment', link.dataset.eta, link.dataset.label);
       selected.querySelector('button').focus({preventScroll:true});
       if (products.getBoundingClientRect().top < 0 || products.getBoundingClientRect().bottom > innerHeight) {
         products.scrollIntoView({block:'start'});
@@ -88,23 +93,51 @@ if (controls) {
   }
   selected.querySelector('button').addEventListener('click', () => {
     select('all');
-    controls.querySelector('[data-filter="all"]').focus({preventScroll:true});
+    const focus = controls.hidden ? intervals[0] : controls.querySelector('[data-filter="all"]');
+    focus?.focus({preventScroll:true});
   });
 }
+
+function explainUnavailable(button, reason) {
+  button.addEventListener('click', () => { reason.hidden = false; });
+}
+const unavailable = document.querySelector('button.download[aria-disabled="true"]');
+if (unavailable) explainUnavailable(unavailable, document.getElementById('invoice-reason'));
 
 const download = document.querySelector('a.download');
 if (download) {
   const error = document.querySelector('.download-error');
+  const note = document.querySelector('.download-note');
   download.addEventListener('click', async event => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !window.fetch) return;
     event.preventDefault();
     if (download.hasAttribute('aria-busy')) return;
     download.setAttribute('aria-busy', 'true');
     error.hidden = true;
+    if (note) note.hidden = true;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch(download.href, {signal: controller.signal});
+      if (response.status === 410) {
+        const refresh = document.createElement('a');
+        refresh.href = location.pathname + location.search;
+        refresh.textContent = 'Обновить заявку';
+        // A change in another tab must not leave the old file URL active here.
+        const paused = document.createElement('button');
+        paused.type = 'button';
+        paused.className = download.className;
+        paused.setAttribute('aria-disabled', 'true');
+        paused.setAttribute('aria-describedby', 'invoice-reason');
+        paused.append(...download.childNodes);
+        download.replaceWith(paused);
+        error.id = 'invoice-reason';
+        error.replaceChildren('Счёт больше не действует. ', refresh);
+        explainUnavailable(paused, error);
+        error.hidden = false;
+        refresh.focus();
+        return;
+      }
       if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/pdf')) {
         throw new Error('PDF unavailable');
       }
@@ -116,6 +149,7 @@ if (download) {
       document.body.append(link);
       link.click();
       link.remove();
+      if (note) note.hidden = false;
       setTimeout(() => URL.revokeObjectURL(link.href), 60000);
     } catch {
       error.hidden = false;
