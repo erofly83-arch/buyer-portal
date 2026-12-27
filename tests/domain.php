@@ -54,6 +54,8 @@ fclose($csv);
 check($order->verifiedPdf() === file_get_contents($dir.'/invoice-demo.pdf'), 'Содержимое PDF');
 foreach (['received'=>[0,null], 'matching'=>[3,5018400], 'issued'=>[9,13178600]] as $stage=>[$n,$sum]) {
     $state = $order->view($stage);
+    $visibleStages = array_slice(array_keys(Order::STAGES), 0, array_search($stage, array_keys(Order::STAGES), true) + 1);
+    check(array_keys($state['demoDates'] ?? []) === $visibleStages, 'Даты только достигнутых этапов '.$stage);
     check($state['processedCount'] === $n, 'Готовность '.$stage);
     check($state['totalKopecks'] === $sum, 'Итог '.$stage);
     check(($state['invoice'] !== null) === ($stage === 'issued'), 'Счёт '.$stage);
@@ -64,8 +66,40 @@ foreach (['received'=>[0,null], 'matching'=>[3,5018400], 'issued'=>[9,13178600]]
             }
         }
         check($item['inInvoice'] === ($stage === 'issued' && $item['id'] < 10), 'Привязка документа');
+        check(isset($item['invoiceLine']) === $item['inInvoice'], 'Снимок только для строк документа');
     }
 }
+foreach (['packing'=>0, 'partial'=>7, 'shipped'=>9, 'delivered'=>9] as $stage=>$sent) {
+    $state = $order->view($stage);
+    check($state['invoice']['payment'] === 'paid' && $state['invoice']['demoPaidAt'] !== null, 'Демо оплаты '.$stage);
+    check($state['invoice']['amount'] === 13178600 && $state['invoice']['lines'] === range(1,9), 'Неизменяемый счёт '.$stage);
+    check($state['shippedCount'] === $sent, 'Число отгруженных позиций '.$stage);
+    check($state['totalCount'] === 9 && $state['processedCount'] === 9 && count($state['items']) === 9, 'Только оплаченные строки '.$stage);
+    check(array_column($state['items'], 'id') === $state['invoice']['lines'], 'Позиции из счёта '.$stage);
+    check($state['transfer']['items'] === [$base['items'][9]], 'Не потеряли позицию вне счёта '.$stage);
+    check($state['transfer']['at'] === $state['invoice']['demoPaidAt'], 'Перенос в момент оплаты '.$stage);
+    check(array_key_last($state['demoDates']) === $stage, 'Нет будущих дат '.$stage);
+    foreach ($state['items'] as $item) {
+        check((bool)$item['shippedAt'] === ($item['id'] <= $sent), 'Состав партии '.$stage.' №'.$item['id']);
+        if ($item['shippedAt']) {
+            check($item['shippedAt'] > $state['invoice']['demoPaidAt'], 'Отгрузка после оплаты');
+        }
+    }
+}
+$continuation = new Order($db, '853933-1');
+$separate = $continuation->view('matching');
+check($separate['parentNumber'] === $base['number'] && $separate['invoice'] === null, 'Связь с исходной заявкой без переноса счёта');
+check($separate['items'] === [$base['items'][9]] && $separate['totalKopecks'] === null, 'Отдельный подбор');
+rejects(InputError::class, fn()=> $continuation->view('delivered'), 'Нельзя получить позицию до подбора');
+$legacy = [
+    'kind'=>'return','revision'=>1,'at'=>'2026-12-24T11:00:00+03:00','number'=>'В-853933-01',
+    'lines'=>[['id'=>1,'quantity'=>2,'unit'=>'шт.','name'=>'Труба','product'=>'Труба']], 'comment'=>'',
+];
+$prior = Portal\Workflow::apply($order->view('delivered'), [$legacy]);
+check($prior['returnTotalKopecks'] === 407600, 'Прежняя запись с количеством без сохранённой цены');
+check($prior['events'][0]['totalKopecks'] === 407600, 'Та же сумма в истории');
+check($order->view('issued') === $base, 'Просмотр демонстрации ничего не меняет в исходной заявке');
+check($base['invoice']['demoPaidAt'] === null && $base['shippedCount'] === 0, 'Счёт не оплачен и не отгружен');
 rejects(InputError::class, fn()=> $order->view('bad'), 'Проверка этапа');
 
 check((new Order(Store::open(dirname(__DIR__))))->view('issued') === $base, 'База и исходные данные');
@@ -81,16 +115,56 @@ foreach (['2-3'=>[7,6584400], '5-7'=>[2,6594200]] as $days=>[$n,$sum]) {
 $readonly = Store::open(dirname(__DIR__));
 rejects(PDOException::class, fn()=> $readonly->exec("UPDATE orders SET email='test@example.com' WHERE 0"), 'Только чтение');
 
+// Each received order has its own paid document. The original order remains untouched.
+$history = $order->history();
+check(array_column($history, 'number') === ['852617','850942','848235'], 'История от новых к старым');
+foreach ($history as $past) {
+    $old = new Order($db, $past['number']);
+    $closed = $old->view('delivered');
+    check($closed['archived'] && $closed['invoice']['payment'] === 'paid', 'Оплаченный архивный заказ');
+    check($closed['shippedCount'] === $closed['totalCount'] && $closed['totalCount'] === $past['count'], 'Все строки получены');
+    check($closed['totalKopecks'] === $closed['invoice']['amount'] && $closed['totalKopecks'] === $past['amount'], 'Итог из архива');
+    check($closed['demoDates']['delivered'] > $closed['demoDates']['shipped'], 'Получение после отправки');
+    check($old->verifiedPdf() === file_get_contents($dir.'/history/'.$past['invoice'].'.pdf'), 'Свой документ');
+    check($old->verifiedPdf() !== $order->verifiedPdf(), 'Отдельный файл от исходной заявки');
+    rejects(InputError::class, fn()=> $old->view('issued'), 'Историю нельзя перевести на этап без оплаты');
+}
+rejects(InputError::class, fn()=> (new Order($db, '000000'))->view('delivered'), 'Неизвестный заказ');
+check($order->view('issued') === $base, 'Архив не меняет текущую заявку');
+
 // Demonstrate a supplier update in an isolated memory database, never on the published order.
 $db->exec("INSERT INTO offers VALUES ('853933',10,'EXAMPLE','Тестовый тройник',124505,NULL,3)");
 $updated = $order->view('issued');
 check($updated['processedCount'] === 10 && $updated['totalKopecks'] === 13676620, 'Предложение по строке 10');
 check(!$updated['items'][9]['inInvoice'] && $updated['invoice'] === $base['invoice'], 'Снимок счёта');
 check($order->view('matching')['processedCount'] === 3, 'Ранний этап не изменился');
-$db->exec('UPDATE offers SET price=1 WHERE line_no=1');
+$db->exec('UPDATE offers SET price=1 WHERE order_no=853933 AND line_no=1');
 check($order->view('issued')['items'][0]['lineTotalKopecks'] === 8, 'Копейки без округления');
-check((int)$db->query('SELECT SUM(quantity*price) FROM invoice_lines')->fetchColumn() === 13178600, 'Сумма по снимку');
+$db->exec("UPDATE offers SET product='Новое название' WHERE order_no=853933 AND line_no=1");
+$db->exec('UPDATE request_lines SET quantity=7 WHERE order_no=853933 AND line_no=1');
+$changed = $order->view('issued');
+$bill = array_filter(array_column($changed['items'], 'invoiceLine'));
+check($changed['items'][0]['lineTotalKopecks'] === 7, 'Актуальная заявка учитывает новое количество');
+check($bill[0]['quantity'] === 8 && $bill[0]['unitPriceKopecks'] === 203800, 'Счёт сохраняет количество и цену');
+check($bill[0]['supplierName'] === $base['items'][0]['supplierName'], 'Название из счёта');
+check(array_sum(array_column($bill, 'lineTotalKopecks')) === 13178600, 'Сумма по снимку');
+check($changed['invoice'] === $base['invoice'], 'Документ не изменился вслед за предложением');
+$revisions = [];
+foreach ([9, 7, 8] as $i=>$qty) {
+    $revisions[] = ['kind'=>'edit', 'revision'=>$i+1, 'at'=>'2026-12-27T18:00:00+03:00',
+        'changes'=>[['type'=>'quantity', 'id'=>1, 'quantity'=>$qty]]];
+    $replayed = Portal\Workflow::apply($changed, $revisions);
+    check((bool)$replayed['invoice'] === ($qty === 8), 'Количество для согласования берётся из снимка счёта');
+}
+check($replayed['items'][0]['unitPriceKopecks'] === 203800, 'Согласованная цена восстановлена из счёта');
+check($replayed['items'][0]['supplierName'] === $bill[0]['supplierName'], 'Восстановлено предложение на момент выставления счёта');
+$paid = $order->view('delivered');
+check($paid['totalKopecks'] === 13178600 && $paid['items'][0]['quantity'] === 8, 'Полученный товар соответствует оплате');
+check($paid['items'][0]['unitPriceKopecks'] === 203800, 'Старая цена выдаётся по оплаченному документу');
+check($paid['transfer']['items'][0]['unitPriceKopecks'] === 124505, 'Позднее предложение после отделения');
+$db->exec('UPDATE invoice_lines SET price=1 WHERE order_no=853933 AND line_no=1');
+rejects(RuntimeException::class, fn()=> $order->view('issued'), 'Сумма снимка должна совпадать с документом');
 rejects(PDOException::class, fn()=> $db->exec("INSERT INTO offers VALUES ('853933',11,'EXAMPLE','Товар',10,NULL,3)"), 'Неизвестный номер строки');
-$db->exec("UPDATE invoices SET pdf=CAST('broken' AS BLOB)");
+$db->exec("UPDATE invoices SET pdf=CAST('broken' AS BLOB) WHERE order_no=853933");
 check($order->verifiedPdf() === null, 'Повреждённый PDF недоступен для скачивания');
 echo "OK: $count проверок\n";
