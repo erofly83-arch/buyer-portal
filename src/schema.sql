@@ -49,3 +49,11 @@ CREATE TABLE invoice_lines (
     FOREIGN KEY (invoice_no, order_no) REFERENCES invoices(number, order_no),
     FOREIGN KEY (order_no, line_no) REFERENCES request_lines(order_no, line_no)
 );
+
+-- Historical examples are complete purchases, not alternate states of the current order.
+CREATE TABLE history_events (
+    order_no TEXT NOT NULL REFERENCES orders(number),
+    name TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    PRIMARY KEY (order_no, name)
+);
