@@ -1,0 +1,12 @@
+/var/
+/.env
+/.idea/
+/.vscode/
+/.DS_Store
+/node_modules/
+/test-results/
+/playwright-report/
+*.sqlite*
+*.log
+*.zip
+__pycache__/
