@@ -5,7 +5,11 @@ require __DIR__.'/../src/http.php';
 
 methods('GET', 'HEAD');
 $model = orderModel();
-$invoice = $model->view(requestedStage())['invoice'];
+$order = buyerView($model);
+if ($order['previousInvoice'] || $order['state'] === 'cancelled') {
+    fail(410, 'Счёт больше не действует. Откройте заявку, чтобы проверить её статус.');
+}
+$invoice = $order['invoice'];
 if (!$invoice) {
     fail(404, 'На этом этапе счёт ещё не выставлен.');
 }
